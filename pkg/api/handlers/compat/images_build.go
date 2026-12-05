@@ -154,6 +154,7 @@ type BuildContext struct {
 	AdditionalBuildContexts map[string]*buildahDefine.AdditionalBuildContext
 	ContainerFiles          []string
 	IgnoreFile              string
+	SecretsDirectory        string
 }
 
 func (b *BuildContext) validateLocalAPIPaths() error {
@@ -360,9 +361,39 @@ func processBuildContext(query url.Values, r *http.Request, buildContext *BuildC
 	return buildContext, nil
 }
 
+// stageSecret returns the path of the secret called name below secretsDirectory.
+// Secrets sent as a separate tar (local API) are already there. Secrets sent inside
+// the context tar are moved out of the context directory to prevent accidental
+// inclusion in images. secretsDirectory lives below the per-build scratch directory,
+// which is removed after the build.
+func stageSecret(contextDirectory, secretsDirectory, name string) (string, error) {
+	if err := os.MkdirAll(secretsDirectory, 0o700); err != nil {
+		return "", err
+	}
+	staged, err := securejoin.SecureJoin(secretsDirectory, name)
+	if err != nil {
+		return "", err
+	}
+	if err := fileutils.Exists(staged); err == nil {
+		return staged, nil
+	}
+	inContext, err := securejoin.SecureJoin(contextDirectory, name)
+	if err != nil {
+		return "", err
+	}
+	contents, err := os.ReadFile(inContext)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(staged, contents, 0o600); err != nil {
+		return "", err
+	}
+	return staged, os.Remove(inContext)
+}
+
 // processSecrets processes build secrets for podman-remote operations.
 // Moves secrets outside build context to prevent accidental inclusion in images.
-func processSecrets(query *BuildQuery, contextDirectory string, queryValues url.Values) ([]string, error) {
+func processSecrets(query *BuildQuery, contextDirectory, secretsDirectory string, queryValues url.Values) ([]string, error) {
 	secrets := []string{}
 	m := []string{}
 	if err := utils.ParseOptionalJSONField(query.Secrets, "secrets", queryValues, &m); err != nil {
@@ -379,13 +410,7 @@ func processSecrets(query *BuildQuery, contextDirectory string, queryValues url.
 				key, val, hasVal := strings.Cut(token, "=")
 				if hasVal {
 					if key == "src" {
-						/* move secret away from contextDir */
-						/* to make sure we dont accidentally commit temporary secrets to image*/
-						builderDirectory, _ := filepath.Split(contextDirectory)
-						// following path is outside build context
-						newSecretPath := filepath.Join(builderDirectory, val)
-						oldSecretPath := filepath.Join(contextDirectory, val)
-						err := os.Rename(oldSecretPath, newSecretPath)
+						newSecretPath, err := stageSecret(contextDirectory, secretsDirectory, val)
 						if err != nil {
 							return nil, err
 						}
@@ -439,7 +464,7 @@ func createBuildOptions(query *BuildQuery, buildCtx *BuildContext, queryValues u
 		return nil, nil, utils.GetBadRequestError("dnssearch", query.DNSSearch, err)
 	}
 
-	secrets, err := processSecrets(query, buildCtx.ContextDirectory, queryValues)
+	secrets, err := processSecrets(query, buildCtx.ContextDirectory, buildCtx.SecretsDirectory, queryValues)
 	if err != nil {
 		return nil, nil, utils.GetBadRequestError("secrets", query.Secrets, err)
 	}
@@ -1084,6 +1109,17 @@ func getLocalBuildContext(r *http.Request, query url.Values, anchorDir string, _
 		return nil, err
 	}
 
+	// The request body, if any, is a tar with the build secrets.
+	buildContext.SecretsDirectory = filepath.Join(anchorDir, "secrets")
+	if r.ContentLength != 0 {
+		if err := os.MkdirAll(buildContext.SecretsDirectory, 0o700); err != nil {
+			return nil, utils.GetInternalServerError(err)
+		}
+		if err := chrootarchive.Untar(r.Body, buildContext.SecretsDirectory, nil); err != nil {
+			return nil, utils.GetInternalServerError(genSpaceErr(err))
+		}
+	}
+
 	if err := buildContext.validateLocalAPIPaths(); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, utils.GetFileNotFoundError(err)
@@ -1190,6 +1226,8 @@ func getBuildContext(r *http.Request, query url.Values, anchorDir string, multip
 	if err != nil {
 		return nil, err
 	}
+
+	buildContext.SecretsDirectory = filepath.Join(anchorDir, "secrets")
 
 	return buildContext, nil
 }

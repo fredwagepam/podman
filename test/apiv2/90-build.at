@@ -80,6 +80,32 @@ t POST "libpod/local/build?localcontextdir=${TMPD}&additionalbuildcontexts=malfo
 
 t POST "libpod/local/build?localcontextdir=${TMPD}&additionalbuildcontexts=malformed-context-spec=localpath:../../nonexistent/directory&t=badcontext" - 400
 
+# Build secrets must be usable in the build but leave no plaintext copy in the
+# context directory or its parent. https://github.com/podman-container-tools/podman/issues/29687
+SECRETD=$(realpath "$(mktemp -d podman-apiv2-test.localsecret.XXXXXXXX)")
+BODYD=$(realpath "$(mktemp -d podman-apiv2-test.localsecretbody.XXXXXXXX)")
+mkdir $SECRETD/ctx
+cat > $SECRETD/ctx/Containerfile << EOF
+FROM $IMAGE
+RUN --mount=type=secret,id=tok cat /run/secrets/tok
+EOF
+secrets=$(jq -nr '["id=tok,src=podman-build-secret-0"] | tojson | @uri')
+
+# Secret sent as a tar body, as the podman client does.
+echo "s3cr3t-from-body" > $BODYD/podman-build-secret-0
+tar --format=posix -C $BODYD -cf $BODYD/secrets.tar podman-build-secret-0
+t POST "libpod/local/build?localcontextdir=${SECRETD}/ctx&secrets=${secrets}&t=localsecretbody" $BODYD/secrets.tar 200
+like "$output" ".*s3cr3t-from-body.*" "secret from request body is available in the build"
+is "$(find $SECRETD -name 'podman-build-secret-*')" "" "no secret left on the host (request body)"
+
+# Secret placed in the context directory, as older podman clients do.
+echo "s3cr3t-from-context" > $SECRETD/ctx/podman-build-secret-0
+t POST "libpod/local/build?localcontextdir=${SECRETD}/ctx&secrets=${secrets}&t=localsecretctx" - 200
+like "$output" ".*s3cr3t-from-context.*" "secret from context directory is available in the build"
+is "$(find $SECRETD -name 'podman-build-secret-*')" "" "no secret left on the host (context directory)"
+
+rm -rf $SECRETD $BODYD
+
 cleanBuildTest
 
 t POST "libpod/local/build?localcontextdir=/nonexistent/directory&t=errortest" - 404

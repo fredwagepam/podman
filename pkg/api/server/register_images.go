@@ -2002,6 +2002,15 @@ func (s *APIServer) registerImagesHandlers(r *mux.Router) error {
 	//  - in: header
 	//    name: X-Registry-Config
 	//    type: string
+	//  - in: body
+	//    name: secrets
+	//    description: |
+	//      Optional tar archive holding the build secrets. Each `src` value of the `secrets` query
+	//      parameter names a file in this archive. The files are unpacked outside the build context
+	//      and removed when the build finishes.
+	//    schema:
+	//      type: string
+	//      format: binary
 	//  - in: query
 	//    name: localcontextdir
 	//    type: string
